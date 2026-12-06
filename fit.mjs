@@ -4,6 +4,9 @@
 //
 //   node fit.mjs README.md ...        재기만 한다(어긋난 곳이 있으면 끝 코드 1)
 //   node fit.mjs --fix README.md ...  손 안 대도 되는 것(토씨 붙이기 · 줄바꿈 · 문장 나누기)을 고친다
+//   node fit.mjs --phone README.md    폰에서 표 칸 낱말이 중간에서 꺾이지 않게 잇개를 넣고, 폰 폭의 표를 잰다
+//   node fit.mjs --phone=all ...      본문 문단 · 목록에도 넣는다
+//   node fit.mjs --unphone ...        잇개를 모두 뺀다(손으로 고치기 전에)
 //
 // 규칙은 RULES.md 에 있다.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -11,10 +14,17 @@ import { readFileSync, writeFileSync } from "node:fs";
 /** 글 폭(em). 2026-12-05 GitHub 저장소 첫 화면에서 실제로 줄이 꺾인 자리로 맞춘 값이다(본문 한 줄 ≈ 55.5em). */
 export const BUDGET = { body: 50, h1: 25, h2: 33, h3: 40, table: 50, listStep: 2 };
 
+/** 폰 글 폭(em). 393pt 폭 폰에서 README 표가 차지한 폭 327pt ÷ 16px. 표 칸 여백은 PC 와 같이 1.7em. */
+export const PHONE = 20;
+
+/** 낱말 잇개(U+2060). 보이지 않고, 앞뒤 글자 사이에서 줄을 꺾지 못하게 한다. */
+export const JOIN = "\u2060";
+
 const PARTICLES = ["은", "는", "이", "가", "을", "를", "의", "에", "에서", "에는", "에도", "와", "과", "로", "으로", "도", "만", "라", "이라", "이다", "입니다", "까지", "부터", "처럼", "보다", "뿐", "뿐입니다", "에게", "에게는", "라고", "이라고", "대로", "이고", "이며", "이나", "나", "랑"];
 
 /** 글자 하나의 폭(em). 한글 · 전각 1, 영문 대문자 0.65, 그 밖의 영문 · 숫자 0.5~0.55, 빈칸 0.27, 문장부호 0.3. */
 export function charWidth(ch, mono = false) {
+  if (ch === JOIN) return 0;
   const o = ch.codePointAt(0);
   const wide = (o >= 0x1100 && o <= 0x11ff) || (o >= 0x2e80 && o <= 0xa4cf) || (o >= 0xac00 && o <= 0xd7a3) || (o >= 0xf900 && o <= 0xfaff) || (o >= 0xfe30 && o <= 0xfe4f) || (o >= 0xff00 && o <= 0xff60) || (o >= 0x1f300 && o <= 0x1faff) || "「」『』".includes(ch);
   if (wide) return 1;
@@ -92,6 +102,102 @@ function splitSentences(line, budget) {
   return out.map((t, i) => (i === 0 ? lead : pad) + t);
 }
 
+// GitHub 페이지는 lang="en" 이라 브라우저가 한글을 글자마다 꺾는다. 폰처럼 좁으면 「나 / 눔」 이 된다.
+// README 에는 CSS 를 못 넣으니, 꺾일 수 있는 글자 사이에 잇개를 넣어 띄어쓰기 자리에서만 꺾이게 한다.
+const HANGUL = /[가-힣ㄱ-ㅎㅏ-ㅣ]/;
+const ALNUM = /[A-Za-z0-9]/;
+const OPENS = "「『([";
+const CLOSES = "」』)]%";
+/** a 와 b 사이에서 줄이 꺾일 수 있고, 꺾이면 낱말이 갈라지는가. */
+function bond(a, b) {
+  if (HANGUL.test(a)) return HANGUL.test(b) || ALNUM.test(b) || OPENS.includes(b);
+  if (HANGUL.test(b)) return ALNUM.test(a) || CLOSES.includes(a);
+  return false;
+}
+// 건드리지 않는 곳: 코드 칸 · 그림 · 링크 주소 · 꺾쇠 주소 · HTML 태그 · 맨 주소
+const KEEP = /(!\[[^\]]*\]\([^)]*\)|\]\([^)]*\)|<[^>\n]+>|https?:\/\/[^\s)|]+)/;
+
+/** 줄을 [글, 건드리지 않는 곳, 글, …]으로 나눈다. 코드 칸은 여는 백틱 수와 같은 수의 백틱에서 닫힌다. */
+function pieces(line) {
+  const out = [];
+  let text = "";
+  const flush = () => {
+    text.split(KEEP).forEach((p, i) => (i % 2 ? out.push(p) : out.length % 2 ? out.push("", p) : out.push(p)));
+    text = "";
+  };
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== "`") {
+      text += line[i++];
+      continue;
+    }
+    let n = 0;
+    while (line[i + n] === "`") n++;
+    let j = i + n;
+    let close = -1;
+    while (j < line.length) {
+      const k = line.indexOf("`".repeat(n), j);
+      if (k < 0) break;
+      let m = 0;
+      while (line[k + m] === "`") m++;
+      if (m === n) {
+        close = k;
+        break;
+      }
+      j = k + m;
+    }
+    if (close < 0) {
+      text += "`".repeat(n);
+      i += n;
+      continue;
+    }
+    flush();
+    out.push(line.slice(i, close + n));
+    i = close + n;
+  }
+  flush();
+  return out;
+}
+
+function edges(p) {
+  if (p.startsWith("`")) {
+    const inner = p.replace(/^`+ ?| ?`+$/g, "");
+    return [inner[0] ?? "", inner.slice(-1)];
+  }
+  if (p.startsWith("!")) return ["", ""];
+  if (p.startsWith("]")) return ["]", ")"];
+  if (p.startsWith("<")) return [p[1] ?? "", p.slice(-2, -1)];
+  return [p[0], p.slice(-1)];
+}
+
+/** 한 줄의 꺾이면 안 되는 글자 사이마다 잇개를 넣는다. 굵게(** _) 표시는 건너뛰어 본다. */
+export function joinLine(line) {
+  let out = "";
+  let prev = " ";
+  pieces(line).forEach((p, i) => {
+    if (!p) return;
+    if (i % 2) {
+      const [first, last] = edges(p);
+      if (first && bond(prev, first)) out += JOIN;
+      out += p;
+      prev = last || " ";
+      return;
+    }
+    for (const ch of p) {
+      if (ch === "*" || ch === "_") {
+        out += ch;
+        continue;
+      }
+      if (bond(prev, ch)) out += JOIN;
+      out += ch;
+      prev = ch;
+    }
+  });
+  return out;
+}
+
+export const unjoin = (text) => text.split(JOIN).join("");
+
 /** 마크다운을 줄 단위로 나눠 종류를 붙인다. */
 function classify(lines) {
   let fence = false;
@@ -121,9 +227,48 @@ function tableWidth(rows) {
   return Math.round(total * 10) / 10;
 }
 
-export function fit(text, { fix = false } = {}) {
-  const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  let lines = text.split(/\r?\n/);
+const cellsOf = (rows) => rows.filter((r) => !/^\|[\s:|-]+\|$/.test(r.trim())).map((r) => r.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((c) => c.trim()));
+
+/**
+ * 폰 폭에서 표를 잰다. 잇개를 넣은 칸은 띄어쓰기 자리에서만 꺾이니, 칸의 가장 긴 낱말이 그 열의 가장 좁은 폭이다.
+ * 열 폭은 브라우저처럼 나눈다(좁은 폭 + 남는 폭을 「한 줄로 쓸 때 폭 - 좁은 폭」 비율로).
+ * 표가 가장 좁아도 폰 폭을 넘으면 옆으로 밀리고, 머리 줄 · 첫 칸이 두 줄이 되면 짚는다.
+ */
+function phoneTable(rows) {
+  const cells = cellsOf(rows);
+  const cols = Math.max(...cells.map((c) => c.length));
+  const text = (ri, c) => (ri === 0 && c ? `**${c}**` : c ?? "");
+  const max = [];
+  const min = [];
+  for (let i = 0; i < cols; i++) {
+    max.push(Math.max(...cells.map((c, ri) => lineWidth(text(ri, c[i])))) + 1.7);
+    min.push(Math.max(...cells.map((c, ri) => Math.max(0, ...text(ri, c[i]).split(/ +/).map((w) => lineWidth(w))))) + 1.7);
+  }
+  const sumMin = min.reduce((a, b) => a + b, 0);
+  const sumMax = max.reduce((a, b) => a + b, 0);
+  if (sumMin > PHONE) return [{ what: "폰 표 밀림", w: Math.round(sumMin * 10) / 10, budget: PHONE, text: rows[0].trim().slice(0, 40) }];
+  if (sumMax <= PHONE) return [];
+  const width = max.map((m, i) => min[i] + ((m - min[i]) * (PHONE - sumMin)) / (sumMax - sumMin));
+  const out = [];
+  cells.forEach((c, ri) =>
+    c.forEach((cell, ci) => {
+      if (ri > 0 && ci > 0) return;
+      if (lineWidth(text(ri, cell)) + 1.7 > width[ci] + 0.05) out.push({ what: "폰 두 줄", ri, w: Math.round((lineWidth(text(ri, cell)) + 1.7) * 10) / 10, budget: Math.round(width[ci] * 10) / 10, text: cell });
+    }),
+  );
+  return out;
+}
+
+/**
+ * phone: "table"(표 칸에 잇개) · "all"(본문 · 목록까지) · false(뺌) · undefined(있던 대로 둠).
+ * 재기와 고치기는 잇개를 뺀 글로 하고, 마지막에 다시 넣는다.
+ */
+export function fit(source, { fix = false, phone } = {}) {
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  const had = source.includes(JOIN);
+  let lines = unjoin(source).split(/\r?\n/);
+  const hadKinds = new Set(classify(source.split(/\r?\n/)).filter((c) => c.raw.includes(JOIN)).map((c) => c.kind));
+  const scope = phone === undefined ? (had ? ([...hadKinds].some((k) => k !== "table") ? "all" : "table") : false) : phone;
   if (fix) {
     // 1) 토씨 붙이기 · 2) 넘는 줄을 문장 끝에서 나누기
     const cls = classify(lines);
@@ -182,23 +327,40 @@ export function fit(text, { fix = false } = {}) {
     const w = tableWidth(lines.slice(tableStart));
     if (w > BUDGET.table) issues.push({ at: tableStart + 1, what: "표 폭", w, budget: BUDGET.table, text: lines[tableStart].slice(0, 40) });
   }
-  return { text: lines.join(eol), issues };
+  if (scope) {
+    // 폰: 표마다 폭을 재고, 잇개를 넣는다(제목은 넣지 않는다. 제목 글로 만드는 #주소가 바뀐다)
+    let start = -1;
+    cls.forEach((c, i) => {
+      if (c.kind === "table" && start < 0) start = i;
+      if (start >= 0 && (c.kind !== "table" || i === cls.length - 1)) {
+        const end = c.kind === "table" ? i + 1 : i;
+        for (const x of phoneTable(lines.slice(start, end))) issues.push({ at: start + 1 + (x.ri ? x.ri + 1 : 0), ...x });
+        start = -1;
+      }
+    });
+    const kinds = scope === "all" ? ["table", "text", "item", "cont", "quote"] : ["table"];
+    lines = cls.map((c) => (kinds.includes(c.kind) && !/^\|[\s:|-]+\|$/.test(c.raw.trim()) ? joinLine(c.raw) : c.raw));
+  }
+  const text = lines.join(eol);
+  return { text: !fix && phone === undefined ? source : text, issues };
 }
 
 if (process.argv[1] && /fit\.mjs$/.test(process.argv[1])) {
   const args = process.argv.slice(2);
   const fix = args.includes("--fix");
+  const phone = args.includes("--unphone") ? false : args.includes("--phone=all") ? "all" : args.includes("--phone") ? "table" : undefined;
+  const write = fix || phone !== undefined;
   const files = args.filter((a) => !a.startsWith("--"));
   if (!files.length) {
-    console.log("쓰는 법: node fit.mjs [--fix] README.md ...");
+    console.log("쓰는 법: node fit.mjs [--fix] [--phone | --phone=all | --unphone] README.md ...");
     process.exit(2);
   }
   let bad = 0;
   for (const f of files) {
     const src = readFileSync(f, "utf8");
-    const { text, issues } = fit(src, { fix });
-    if (fix && text !== src) writeFileSync(f, text);
-    console.log(`${f}: ${issues.length ? `${issues.length}곳` : "맞음"}${fix && text !== src ? " (고침)" : ""}`);
+    const { text, issues } = fit(src, { fix, phone });
+    if (write && text !== src) writeFileSync(f, text);
+    console.log(`${f}: ${issues.length ? `${issues.length}곳` : "맞음"}${write && text !== src ? " (고침)" : ""}`);
     for (const x of issues) console.log(`  ${x.at}행 ${x.what}${x.w ? ` ${x.w}em > ${x.budget}em` : ""}  ${x.text}`);
     bad += issues.length;
   }
