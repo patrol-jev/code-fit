@@ -360,9 +360,12 @@ if (process.argv[1] && /fit\.mjs$/.test(process.argv[1])) {
     const src = readFileSync(f, "utf8");
     const { text, issues } = fit(src, { fix, phone });
     if (write && text !== src) writeFileSync(f, text);
-    console.log(`${f}: ${issues.length ? `${issues.length}곳` : "맞음"}${write && text !== src ? " (고침)" : ""}`);
-    for (const x of issues) console.log(`  ${x.at}행 ${x.what}${x.w ? ` ${x.w}em > ${x.budget}em` : ""}  ${x.text}`);
-    bad += issues.length;
+    // 폰 검사는 어림값이라 참고로만 보인다(끝 코드에 안 셈). 실제 폰 폭은 기기 · 글꼴마다 다르다.
+    const hard = issues.filter((x) => !x.what.startsWith("폰"));
+    const soft = issues.filter((x) => x.what.startsWith("폰"));
+    console.log(`${f}: ${hard.length ? `${hard.length}곳` : "맞음"}${soft.length ? ` · 폰 참고 ${soft.length}곳` : ""}${write && text !== src ? " (고침)" : ""}`);
+    for (const x of [...hard, ...soft]) console.log(`  ${x.at}행 ${x.what}${x.w ? ` ${x.w}em > ${x.budget}em` : ""}  ${x.text}`);
+    bad += hard.length;
   }
   process.exitCode = bad ? 1 : 0;
 }
